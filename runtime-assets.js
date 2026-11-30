@@ -7,7 +7,6 @@ export const runtimeAssetPaths = Object.freeze({
   indraNativeWasm: 'dist/indra-native.wasm',
   pdfWorker: 'dist/pdf.worker.min.mjs', recognitionWorker: 'dist/recognition-worker.js',
   preparationWorker: 'dist/preparation-worker.js', detectorWorker: 'dist/detector-worker.js',
-  layoutWorker: 'tesseract-layout-worker.js', layoutCore: 'assets/layout-core.mjs', layoutWasm: 'assets/layout-core.wasm',
   detectorConfig: 'assets/detectors/config.json', indraDetector: 'assets/detectors/indra/model.onnx',
   ...Object.fromEntries(Object.values(ocrModels).flatMap(model => Object.values(model).map(path => [path, path]))),
 });

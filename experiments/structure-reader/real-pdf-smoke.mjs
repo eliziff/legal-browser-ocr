@@ -28,7 +28,7 @@ try {
     await page.locator('#file').setInputFiles(path);
     await page.waitForFunction(()=>!document.querySelector('#all').disabled,{},{timeout:90000});
     if(await page.locator('#download').isDisabled()) {
-      await page.locator('#segmentation').selectOption('tesseract');
+      await page.locator('#segmentation').selectOption('detector');
       await page.locator('#all').click();
     }
     await page.waitForFunction(()=>!document.querySelector('#download').disabled,{},{timeout:180000});

@@ -41,8 +41,8 @@ const thumbnailPreviews = previewMode === 'thumbnail';
 const omitPreviews = previewMode === 'none';
 const explicitPdfPort=experimental.get('pdfPort')!=='0';
 const scanPages=defaults.scanPages&&experimental.get('scanPages')!=='0';
-const detector = experimental.get('detector') === 'tesseract' ? null : experimental.get('detector') || 'indra';
-if (detector && !['indra', 'paddle'].includes(detector)) throw new Error(`Unknown detector: ${detector}`);
+const detector = experimental.get('detector') || 'indra';
+if (!['indra', 'paddle'].includes(detector)) throw new Error(`Unknown detector: ${detector}`);
 const detectorLimit=experimental.get('detectorLimit');
 if(detectorLimit&&!['min','max'].includes(detectorLimit))throw new Error(`Unknown detector resize limit: ${detectorLimit}`);
 const workerPoolSize = experimental.has('pool') ? Number(experimental.get('pool')) : defaults.workerPoolSize;
@@ -71,8 +71,6 @@ const atlasBatch = experimental.get('atlas') !== '0';
 const layoutWorkerCount = Math.max(1, Number(experimental.get('layoutWorkers')) || defaults.layoutWorkerCount);
 const layoutScale = Number(experimental.get('layoutScale'))||1;
 const trimLayout = experimental.get('layoutTrim')==='1';
-const layoutPsm = Number(experimental.get('layoutPsm'))||3;
-const layoutBinaryThreshold = Number(experimental.get('layoutBinary'))||0;
 const retryThreshold = Number(experimental.get('retry')) || 0;
 const retryScale = Number(experimental.get('retryScale')) || 1;
 const collectConfidence = retryThreshold > 0 || experimental.get('confidence') === '1';
@@ -113,22 +111,18 @@ let lineRecognizer;
 let loadedFile = null, ocrPages = null, busy = false, modelReady = false;
 let poolReady = Promise.resolve(), recognitionPool;
 let cpuFallback = false;
-const hasPageLayout = !embedded || Boolean(embedded.layoutCore || embedded.indraDetector);
-const layoutOptions={sourceResolution:Math.round(200*layoutScale),trim:trimLayout,psm:layoutPsm,binaryThreshold:layoutBinaryThreshold};
-if(detector){
-  layoutOptions.workerPath=await assetUrl('detectorWorker','./dist/detector-worker.js');
-  const layoutRuntime = layoutExecutionProvider === 'webgpu' ? gpuRuntimePaths : runtimePaths;
-  layoutOptions.modelOptions={backend:detector,executionProvider:layoutExecutionProvider,modelPath:await assetUrl(`${detector}Detector`,`./assets/detectors/${detector}/model.onnx`,'application/octet-stream'),configPath:await assetUrl('detectorConfig','./assets/detectors/config.json','application/json'),runtimeMjs:layoutRuntime.mjs,runtimeWasm:layoutRuntime.wasm,nativeWasmPath:detector==='indra'&&layoutExecutionProvider!=='webgpu'?await assetUrl('indraNativeWasm','./dist/indra-native.wasm','application/wasm'):undefined,longSide:Number(experimental.get('detectorSide'))||tier.detectorSide,limitType:detectorLimit||undefined,sessionOptions};
-  $('segmentation').querySelector('[value="tesseract"]').textContent=detector==='indra'?'Indra line detection':'Paddle line detection';
-} else {
-  layoutOptions.workerPath=await assetUrl('layoutWorker','./tesseract-layout-worker.js');
-  layoutOptions.corePath=await assetUrl('layoutCore','./assets/layout-core.mjs');
-  layoutOptions.wasmPath=await assetUrl('layoutWasm','./assets/layout-core.wasm','application/wasm');
-}
+const hasPageLayout = !embedded || Boolean(embedded.indraDetector);
+const layoutRuntime = layoutExecutionProvider === 'webgpu' ? gpuRuntimePaths : runtimePaths;
+const layoutOptions={
+  trim:trimLayout,
+  workerPath:await assetUrl('detectorWorker','./dist/detector-worker.js'),
+  modelOptions:{backend:detector,executionProvider:layoutExecutionProvider,modelPath:await assetUrl(`${detector}Detector`,`./assets/detectors/${detector}/model.onnx`,'application/octet-stream'),configPath:await assetUrl('detectorConfig','./assets/detectors/config.json','application/json'),runtimeMjs:layoutRuntime.mjs,runtimeWasm:layoutRuntime.wasm,nativeWasmPath:detector==='indra'&&layoutExecutionProvider!=='webgpu'?await assetUrl('indraNativeWasm','./dist/indra-native.wasm','application/wasm'):undefined,longSide:Number(experimental.get('detectorSide'))||tier.detectorSide,limitType:detectorLimit||undefined,sessionOptions},
+};
+$('segmentation').querySelector('[value="detector"]').textContent=detector==='indra'?'Indra line detection':'Paddle line detection';
 const layoutPool = createLayoutPool(layoutOptions, hasPageLayout ? layoutWorkerCount : 0);
 const layoutReady = Promise.resolve();
 if (!hasPageLayout) {
-  $('segmentation').querySelector('[value="tesseract"]').remove();
+  $('segmentation').querySelector('[value="detector"]').remove();
   $('segmentation').value = 'fast';
 }
 
@@ -306,7 +300,7 @@ function withoutRunningHeader(lines, source) {
   return rule?lines.filter(line=>Number(line.dataset.y||0)>Number(rule.dataset.y)):lines;
 }
 
-async function tesseractLines(source,timing) {
+async function detectPageLines(source,timing) {
   let layoutSource=source;
   if(layoutScale!==1){layoutSource=document.createElement('canvas');layoutSource.width=Math.max(1,Math.round(source.width*layoutScale));layoutSource.height=Math.max(1,Math.round(source.height*layoutScale));layoutSource.getContext('2d').drawImage(source,0,0,layoutSource.width,layoutSource.height)}
   let boxes=await findLayoutLines(layoutSource,timing);
@@ -338,7 +332,7 @@ async function infer(lines,scale,allowRetry=true) {
 
 async function segment(canvas,timing) {
   const started=performance.now(),segmentation=$('segmentation').value;
-  const lines=segmentation==='tesseract'?await tesseractLines(canvas,timing):segmentation==='none'?[canvas]:withoutRunningHeader(lineCanvases(canvas),canvas);
+  const lines=segmentation==='detector'?await detectPageLines(canvas,timing):segmentation==='none'?[canvas]:withoutRunningHeader(lineCanvases(canvas),canvas);
   return {lines,seconds:(performance.now()-started)/1000};
 }
 
@@ -347,7 +341,7 @@ async function recognize(canvas, timing, withLayout=false,batch) {
   const {lines,seconds}=await segment(canvas,timing);
   if(timing){timing.layout_seconds=seconds;timing.layout_boxes=lines.map(line=>line.ocrBox||{x:line.x||0,y:line.y||0,width:line.width,height:line.height})}
   const inferenceStarted=performance.now();
-  const texts=workerPoolSize&&$('segmentation').value==='tesseract'
+  const texts=workerPoolSize&&$('segmentation').value==='detector'
     ?await recognizeInPool(await createImageBitmap(canvas),lines.map(({x,y,width,height})=>({x,y,width,height})),mode,true,timing,batch,()=>createImageBitmap(canvas))
     :(await infer(lines,mode)).map(item=>item.text);
   if(timing)timing.inference_seconds=(performance.now()-inferenceStarted)/1000;
@@ -415,7 +409,7 @@ $('all').onclick=async()=>{
   const count=pdf?.numPages||1,started=performance.now(),results=new Array(count);
   const timings=collectTimings?new Array(count):null;
   const active=recognitionPool?.configuration||{backend,workerPoolSize,pageBatch};
-  const fixed=fixedBatches&&active.backend==='webgpu'&&active.workerPoolSize>0&&$('segmentation').value==='tesseract';
+  const fixed=fixedBatches&&active.backend==='webgpu'&&active.workerPoolSize>0&&$('segmentation').value==='detector';
   const microbatches=fixed?Array.from({length:Math.ceil(count/active.pageBatch)},(_,group)=>({expected:Math.min(active.pageBatch,count-group*active.pageBatch)})):[];
   const entries=[{pre:text},...Array.from({length:Math.max(0,count-1)},(_,index)=>{
     const pair=document.createElement('article');pair.className='pair';

@@ -24,7 +24,7 @@ test('document microbatches retain fixed page membership despite completion orde
 });
 
 test('documents use parallel pages only with isolated recognition workers',()=>{
-  assert.equal(documentWorkers(4,'tesseract'),4);
+  assert.equal(documentWorkers(4,'detector'),4);
   assert.equal(documentWorkers(4,'fast'),1);
   assert.equal(documentWorkers(4,'none'),1);
 });
@@ -34,7 +34,7 @@ test('app and embedding defaults share CPU budgets and the pipelined GPU configu
   assert.equal(runtimeDefaults('webgpu',12).layoutWorkerCount,4);
   for (const parallelism of [1, 2, 4, 8, 16]) {
     const cpu = runtimeDefaults('wasm', parallelism), gpu = runtimeDefaults('webgpu', parallelism);
-    assert.ok(cpu.workerPoolSize >= 1 && cpu.workerPoolSize <= 6);
+    assert.equal(cpu.workerPoolSize, recognitionWorkers(parallelism));
     assert.ok(cpu.workerPoolSize < parallelism || parallelism === 1);
     assert.equal(cpu.pageConcurrency, cpu.workerPoolSize);
     assert.equal(cpu.prepareWorker, false);

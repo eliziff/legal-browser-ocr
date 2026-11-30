@@ -2,15 +2,10 @@
 const absolute = path => typeof path === 'string' && (path.startsWith('data:') || path.startsWith('blob:'))
   ? path : new URL(path, location.href).href;
 
-export class TesseractLayout {
-  constructor({ workerPath = './tesseract-layout-worker.js', corePath = './dist/layout-core.mjs', wasmPath = './dist/layout-core.wasm', sourceResolution = 200, trim = false, psm = 3, binaryThreshold = 0, modelOptions } = {}) {
+export class LayoutWorker {
+  constructor({ workerPath = './dist/detector-worker.js', trim = false, modelOptions } = {}) {
     this.worker = new Worker(workerPath);
-    this.corePath = absolute(corePath);
-    this.wasmPath = absolute(wasmPath);
-    this.sourceResolution = sourceResolution;
     this.trim = trim;
-    this.psm = psm;
-    this.binaryThreshold = binaryThreshold;
     this.modelOptions = modelOptions && { ...modelOptions };
     if(modelOptions)for(const key of ['modelPath','configPath','runtimeMjs','runtimeWasm','nativeWasmPath'])
       if(modelOptions[key])this.modelOptions[key]=absolute(modelOptions[key]);
@@ -50,7 +45,7 @@ export class TesseractLayout {
     const id = ++this.nextId;
     const result = new Promise((resolve, reject) => this.pending.set(id, { resolve, reject, x, y, timing }));
     try {
-      this.worker.postMessage({ id, bitmap, pixels, width, height, corePath: this.corePath, wasmPath: this.wasmPath, sourceResolution: this.sourceResolution, psm: this.psm, binaryThreshold: this.binaryThreshold, modelOptions: this.modelOptions, profile: Boolean(timing) }, [bitmap ?? pixels]);
+      this.worker.postMessage({ id, bitmap, pixels, width, height, modelOptions: this.modelOptions, profile: Boolean(timing) }, [bitmap ?? pixels]);
     } catch (error) {
       bitmap?.close(); this.pending.get(id).reject(error); this.pending.delete(id);
     }

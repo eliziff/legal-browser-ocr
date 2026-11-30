@@ -13,7 +13,7 @@
   <p>PDF rendering and OCR run locally in this browser. Recognize a document, then download its original pages with searchable, selectable text.</p>
   <form id="form">
     <label>PNG or PDF<input id="file" type="file" accept="image/png,application/pdf,.png,.pdf" required></label>
-    <label>Page layout<select id="segmentation"><option value="tesseract">Tesseract layout</option><option value="fast">Fast projection</option><option value="none">No segmentation</option></select></label>
+    <label>Page layout<select id="segmentation"><option value="detector">Indra line detection</option><option value="fast">Fast projection</option><option value="none">No segmentation</option></select></label>
     <label>Recognition quality<select id="mode"><option value="quality">Quality</option><option value="balanced" selected>Balanced</option><option value="fast">Fast</option><option value="turbo">Turbo</option><option value="extreme">Extreme · more errors</option></select></label>
     <button id="all" type="button" disabled>Recognize document</button>
     <button id="download" type="button" class="secondary" disabled>Download searchable PDF</button>

@@ -14,7 +14,7 @@ export function packageAssets(variant = 'full', native = false) {
   const packs = native ? nativeModels : ocrModels;
   const modelKeys = new Set(Object.values(ocrModels).flatMap(Object.values));
   const selectedKeys = new Set(selectedModels.flatMap(name => [packs[name].cpu, packs[name].codec, ...(gpuEnabled ? [packs[name].gpu] : [])]));
-  const omitted = new Set(gpuEnabled ? [] : ['gpuMjs', 'gpuWasm', 'layoutWorker', 'layoutCore', 'layoutWasm', 'preparationWorker']);
+  const omitted = new Set(gpuEnabled ? [] : ['gpuMjs', 'gpuWasm', 'preparationWorker']);
   const sources = { ortMjs: 'assets/indra-kernels/hswish/ort-wasm-simd-threaded.mjs',
     ortWasm: 'assets/indra-kernels/hswish/ort-wasm-simd-threaded.wasm',
     indraNativeWasm: 'indra-native.wasm',

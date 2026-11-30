@@ -1,13 +1,18 @@
 import { takeRecognitionBatch } from './worker-policy.js';
-import { TesseractLayout } from './tesseract-layout.js';
+import { LayoutWorker } from './layout-worker.js';
 
 export function createLayoutPool(options, count) {
-  const workers = Array.from({ length: count }, () => new TesseractLayout(options)), idle = [...workers], queue = [];
+  const workers = [], idle = [], queue = [];
   let stopped;
   function pump() {
-    while (idle.length && queue.length) {
-      const worker = idle.pop(), task = queue.shift();
-      worker.findLines(task.canvas, task.timing).then(task.resolve, task.reject).finally(() => { idle.push(worker); pump(); });
+    while (queue.length) {
+      let worker = idle.pop();
+      if (!worker && workers.length < count) workers.push(worker = new LayoutWorker(options));
+      if (!worker) break;
+      const task = queue.shift();
+      worker.findLines(task.canvas, task.timing).then(task.resolve, task.reject).finally(() => {
+        if (!stopped) { idle.push(worker); pump(); }
+      });
     }
   }
   return {
@@ -69,7 +74,7 @@ export function createRecognitionPool({ fallback, ...settings }) {
   };
 }
 
-function createWorkerPool({ workerUrl, preparationUrl, runtime, model, codec, indraWasm, options }) {
+function createWorkerPool({ workerUrl, preparationUrl, runtime, model, codec, indraWasm, detector, options }) {
   const { workerPoolSize, pageBatch, batchSize, bucketSize, sortedBatches, sessionOptions,
     backend, recognizer, widthMultiple, workerThreads, gpuArgMax, captureMode, captureEnabled, gpuCacheShapes, gpuPrep, gpuDirect, collectTimings } = options;
   const slots = [], idle = [], queue = [], prepared = new Map();
@@ -86,37 +91,27 @@ function createWorkerPool({ workerUrl, preparationUrl, runtime, model, codec, in
     prepared.clear();
     for (const task of queue.splice(0)) { task.bitmap?.close(); task.reject(cause); }
   }
-  function pump() {
-    if (error || flush && queue.length < pageBatch && !queue[0]?.batch) return;
-    while (idle.length && queue.length) {
-      const tasks = takeRecognitionBatch(queue, pageBatch);
-      if (!tasks.length) return;
-      const slot = idle.pop(); slot.tasks = tasks;
-      const pages = tasks.map(task => ({ bitmap: task.bitmap, prepared: task.prepared, lines: task.lines }));
-      const transfers = tasks.flatMap(task => task.prepared ? task.prepared.map(line => line.gray.buffer) : [task.bitmap]);
-      try { slot.worker.postMessage({ type: 'recognize', scale: tasks[0].scale, pages }, transfers); }
-      catch (cause) { dispose(cause); }
-    }
-  }
-  const ready = Promise.all([
-    ...Array.from({ length: workerPoolSize }, () => new Promise((resolve, reject) => {
-      const worker = new Worker(workerUrl), slot = { worker, tasks: null, rejectReady: reject }; slots.push(slot);
+  function spawnWorker() {
+    return new Promise((resolve, reject) => {
+      if (error) { reject(error); return; }
+      const worker = new Worker(workerUrl), slot = { worker, tasks: null, starting: true, rejectReady: reject };
+      slots.push(slot);
       worker.onmessage = ({ data }) => {
         if (data.type === 'fatal') { dispose(new Error(data.message)); return; }
-        if (data.type === 'ready') { idle.push(slot); resolve(); pump(); return; }
+        if (data.type === 'ready') { slot.starting = false; idle.push(slot); resolve(); pump(); return; }
         const tasks = slot.tasks; slot.tasks = null;
         if (data.type === 'error') {
-          if (!tasks) { reject(new Error(data.message)); return; }
+          if (!tasks) { const err = new Error(data.message); reject(err); dispose(err); return; }
           for (const task of tasks) task.reject(new Error(data.message));
         } else if (tasks) {
-          const count = tasks.reduce((sum, task) => sum + task.lines.length, 0);
-          tasks.forEach((task, index) => {
+          const count = tasks.reduce((sum, task) => sum + (task.lines?.length ?? 1), 0);
+          tasks.forEach((task, taskIndex) => {
             if (task.timing && data.timing) {
-              const fraction = count ? task.lines.length / count : 1 / tasks.length;
+              const fraction = count ? (task.lines?.length ?? 1) / count : 1 / tasks.length;
               for (const [key, value] of Object.entries(data.timing)) task.timing[key] = (task.timing[key] || 0) + value * fraction;
               task.timing.recognition_batch_pages = tasks.length;
             }
-            task.resolve(task.includeLines ? data.pages[index].lines : data.pages[index].text);
+            task.resolve(task.includeLines ? data.pages[taskIndex].lines : data.pages[taskIndex].text);
           });
         }
         idle.push(slot); pump();
@@ -124,11 +119,35 @@ function createWorkerPool({ workerUrl, preparationUrl, runtime, model, codec, in
       worker.onerror = event => dispose(new Error(event.message || 'Recognition worker failed'));
       const copy = model.slice();
       const wasmCopy = indraWasm ? new Uint8Array(indraWasm).slice() : undefined;
-      const transfers = wasmCopy ? [copy.buffer, wasmCopy.buffer] : [copy.buffer];
+      const detCopy = detector?.model ? new Uint8Array(detector.model).slice() : undefined;
+      const transfers = [copy.buffer, ...(wasmCopy ? [wasmCopy.buffer] : []), ...(detCopy ? [detCopy.buffer] : [])];
       worker.postMessage({ type: 'init', backend, captureMode, captureEnabled, gpuCacheShapes, gpuPrep, gpuDirect, workerThreads, runtimeMjs: runtime.mjs,
-        runtimeWasm: runtime.wasm, indraWasm: wasmCopy, model: copy, codec, recognizer, widthMultiple, gpuArgMax, timing: collectTimings,
+        runtimeWasm: runtime.wasm, indraWasm: wasmCopy, detector: detector && { ...detector, ...(detCopy ? { model: detCopy } : {}) },
+        model: copy, codec, recognizer, widthMultiple, gpuArgMax, timing: collectTimings,
         batchSize, bucketSize, sortedBatches, sessionOptions }, transfers);
-    })),
+    });
+  }
+  function pump() {
+    if (error || flush && queue.length < pageBatch && !queue[0]?.batch) return;
+    while (idle.length && queue.length) {
+      const tasks = takeRecognitionBatch(queue, pageBatch);
+      if (!tasks.length) return;
+      const slot = idle.pop(); slot.tasks = tasks;
+      const pages = tasks.map(task => ({
+        bitmap: task.bitmap,
+        ...(task.prepared ? { prepared: task.prepared } : {}),
+        ...(task.lines ? { lines: task.lines } : {}),
+      }));
+      const transfers = tasks.flatMap(task => task.prepared ? task.prepared.map(line => line.gray.buffer) : [task.bitmap]);
+      try { slot.worker.postMessage({ type: 'recognize', scale: tasks[0].scale, pages }, transfers); }
+      catch (cause) { dispose(cause); }
+    }
+    const startingCount = slots.filter(slot => slot.starting).length;
+    const needed = Math.min(workerPoolSize, slots.length + Math.max(0, queue.length - idle.length - startingCount));
+    while (slots.length < needed) spawnWorker().catch(() => {});
+  }
+  const ready = Promise.all([
+    ...(workerPoolSize > 0 ? [spawnWorker()] : []),
     ...(preparationUrl ? [new Promise((resolve, reject) => {
       preparation = new Worker(preparationUrl); prepared.set(0, { reject });
       preparation.onmessage = ({ data }) => {
@@ -150,7 +169,7 @@ function createWorkerPool({ workerUrl, preparationUrl, runtime, model, codec, in
       let crops;
       try {
         await ready; if (error) throw error;
-        if (preparation) {
+        if (preparation && lines) {
           const id = ++nextId, source = bitmap; bitmap = undefined;
           crops = await new Promise((resolve, reject) => {
             prepared.set(id, { resolve, reject, timing });

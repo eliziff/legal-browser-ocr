@@ -1,7 +1,34 @@
 import { decodeClassIds } from './recognizer.js';
 
-async function createHandle(wasmBytes, modelBytes, loadFnName) {
+export function isPackedBinary(bytes, magic = 'INDRA1\0\0') {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (arr.byteLength < 8) return false;
+  for (let i = 0; i < 8; i++) if (arr[i] !== magic.charCodeAt(i)) return false;
+  return true;
+}
+
+export async function packIndraModel(wasmBytes, modelBytes) {
+  if (isPackedBinary(modelBytes)) return modelBytes instanceof Uint8Array ? modelBytes : new Uint8Array(modelBytes);
   const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const { memory, alloc, dealloc, indra_pack } = instance.exports;
+  if (typeof indra_pack !== 'function') return modelBytes;
+  const src = modelBytes instanceof Uint8Array ? modelBytes : new Uint8Array(modelBytes);
+  const inPtr = alloc(src.length), lenPtr = alloc(4);
+  try {
+    new Uint8Array(memory.buffer, inPtr, src.length).set(src);
+    const outPtr = indra_pack(inPtr, src.length, lenPtr);
+    if (!outPtr) throw new Error('Failed to pack Indra model weights');
+    const outLen = new Uint32Array(memory.buffer, lenPtr, 1)[0];
+    try { return new Uint8Array(memory.buffer, outPtr, outLen).slice(); }
+    finally { dealloc(outPtr, outLen); }
+  } finally {
+    dealloc(inPtr, src.length);
+    dealloc(lenPtr, 4);
+  }
+}
+
+async function createHandle(wasmBytes, modelBytes, loadFnName, sharedInstance = null) {
+  const instance = sharedInstance || (await WebAssembly.instantiate(wasmBytes)).instance;
   const { memory, alloc, dealloc } = instance.exports;
   const loadFn = instance.exports[loadFnName];
   if (typeof loadFn !== 'function') throw new Error(`Missing Wasm export: ${loadFnName}`);
@@ -97,8 +124,8 @@ export class DetectorNativeRuntime {
     this.outCap = 0;
   }
 
-  static async create(wasmBytes, modelBytes) {
-    const { instance, handle } = await createHandle(wasmBytes, modelBytes, 'detector_load');
+  static async create(wasmBytes, modelBytes, sharedInstance = null) {
+    const { instance, handle } = await createHandle(wasmBytes, modelBytes, 'detector_load', sharedInstance);
     return new DetectorNativeRuntime(instance, handle);
   }
 

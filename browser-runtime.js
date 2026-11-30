@@ -5,8 +5,8 @@ import { ocrModels, ocrTier, DEFAULT_TIER } from './ocr-tiers.js';
 import { runtimeDefaults, processingBackend } from './worker-policy.js';
 
 /** Headless embedding API. Hosts supply packaged bytes/URLs; recognition choices belong here. */
-export function createBrowserOcr(assets) {
-  let configuration, disposed = false, idleTimer, initializationTimer, failure, layout, recognition, rejectDisposal;
+export function createBrowserOcr(assets, { maxPages } = {}) {
+  let configuration, disposed = false, idleTimer, initializationTimer, failure, recognition, layout, rejectDisposal;
   const jobs = new Set();
   const ended = new Promise((_, reject) => { rejectDisposal = reject; });
   ended.catch(() => {});
@@ -23,33 +23,61 @@ export function createBrowserOcr(assets) {
   }
   const ready = (async () => {
     const backend = await processingBackend();
-    configuration = { backend, tier: DEFAULT_TIER, ...runtimeDefaults(backend) };
+    const defaults = runtimeDefaults(backend);
+    const cap = maxPages > 0 ? Math.max(1, maxPages) : Infinity;
+    const workerPoolSize = Math.min(defaults.workerPoolSize, cap);
+    const layoutWorkerCount = Math.min(defaults.layoutWorkerCount, cap);
+    configuration = { backend, tier: DEFAULT_TIER, ...defaults, workerPoolSize, layoutWorkerCount,
+      pageConcurrency: Math.min(defaults.pageConcurrency, cap) };
     const tier = ocrTier(), pack = ocrModels[tier.model];
     const cpu = { mjs: 'ortMjs', wasm: 'ortWasm' }, gpu = { mjs: 'gpuMjs', wasm: 'gpuWasm' };
-    const paths = backend === 'webgpu' ? gpu : cpu;
     const loadRuntime = async paths => ({ mjs: await assets.url(paths.mjs), wasm: await assets.url(paths.wasm) });
-    const [model, codec, indraWasm, nativeWasmUrl, workerUrl, detectorUrl, detectorModel, detectorConfig, runtime, layoutRuntime, preparationUrl] = await Promise.all([
-      assets.bytes(backend === 'webgpu' ? pack.gpu : pack.cpu), assets.bytes(pack.codec),
+    const [indraWasm, indraWasmUrl] = await Promise.all([
       assets.bytes('indraNativeWasm').catch(() => undefined),
-      assets.url('indraNativeWasm').catch(() => undefined),
-      assets.url('recognitionWorker'), assets.url('detectorWorker'), assets.url('indraDetector'), assets.url('detectorConfig'),
-      loadRuntime(paths), loadRuntime(configuration.layoutBackend === 'webgpu' ? gpu : cpu),
+      backend === 'webgpu' ? assets.url('indraNativeWasm').catch(() => undefined) : Promise.resolve(undefined),
+    ]);
+    const nativeGpu = backend === 'webgpu' && Boolean(indraWasm);
+    const [model, codec, workerUrl, detectorWorkerUrl, detectorModel, detectorConfig, runtime, gpuLayoutRuntime, preparationUrl] = await Promise.all([
+      assets.bytes(backend === 'webgpu' && !nativeGpu ? pack.gpu : pack.cpu), assets.bytes(pack.codec),
+      assets.url('recognitionWorker'),
+      backend === 'webgpu' ? assets.url('detectorWorker') : Promise.resolve(undefined),
+      assets.url('indraDetector'), assets.url('detectorConfig'),
+      backend === 'webgpu' && !nativeGpu ? loadRuntime(gpu) : Promise.resolve(null),
+      configuration.layoutBackend === 'webgpu' ? loadRuntime(gpu) : Promise.resolve(null),
       configuration.prepareWorker ? assets.url('preparationWorker') : undefined,
     ]);
+    const cpuRuntime = runtime || (indraWasm ? {} : await loadRuntime(cpu));
+    const layoutRuntime = gpuLayoutRuntime || (indraWasm ? {} : cpuRuntime);
     if (disposed) throw failure;
-    layout = createLayoutPool({ workerPath: detectorUrl, modelOptions: {
-      backend: 'indra', executionProvider: configuration.layoutBackend, longSide: tier.detectorSide,
-      modelPath: detectorModel, configPath: detectorConfig, runtimeMjs: layoutRuntime.mjs,
+    const detector = {
+      backend: 'indra',
+      executionProvider: configuration.layoutBackend,
+      longSide: tier.detectorSide,
+      modelPath: detectorModel,
+      configPath: detectorConfig,
+      runtimeMjs: layoutRuntime.mjs,
       runtimeWasm: layoutRuntime.wasm,
-      ...(configuration.layoutBackend !== 'webgpu' && nativeWasmUrl && { nativeWasmPath: nativeWasmUrl }),
       sessionOptions: configuration.sessionOptions,
-    } }, configuration.layoutWorkerCount);
-    const settings = { workerUrl, preparationUrl, runtime, model, indraWasm,
+    };
+    if (backend === 'webgpu') {
+      layout = createLayoutPool({
+        workerPath: detectorWorkerUrl,
+        modelOptions: { ...detector, ...(indraWasm ? { nativeWasm: indraWasm } : indraWasmUrl ? { nativeWasmPath: indraWasmUrl } : {}) },
+      }, configuration.layoutWorkerCount);
+    }
+    const settings = { workerUrl, preparationUrl, runtime: cpuRuntime, model, indraWasm, detector,
       codec: JSON.parse(new TextDecoder().decode(codec)), options: { ...configuration, recognizer: 'indra' } };
     recognition = createRecognitionPool({ ...settings, ...(backend === 'webgpu' && { fallback: async () => {
-      const model = await assets.bytes(pack.cpu);
-      configuration = { backend: 'wasm', tier: DEFAULT_TIER, ...runtimeDefaults('wasm') };
-      return { ...settings, model, indraWasm, runtime: layoutRuntime, preparationUrl: undefined,
+      layout?.dispose(new Error('GPU OCR fell back to CPU'));
+      layout = undefined;
+      const cpuModel = nativeGpu ? model : await assets.bytes(pack.cpu);
+      const fallbackDefaults = runtimeDefaults('wasm');
+      configuration = { backend: 'wasm', tier: DEFAULT_TIER, ...fallbackDefaults,
+        workerPoolSize: Math.min(fallbackDefaults.workerPoolSize, cap),
+        layoutWorkerCount: Math.min(fallbackDefaults.layoutWorkerCount, cap),
+        pageConcurrency: Math.min(fallbackDefaults.pageConcurrency, cap) };
+      const fallbackRuntime = indraWasm ? {} : await loadRuntime(cpu);
+      return { ...settings, runtime: fallbackRuntime, model: cpuModel, indraWasm, preparationUrl: undefined,
         options: { ...configuration, recognizer: 'indra' } };
     } }) });
     await recognition.ready; quiet();
@@ -69,11 +97,15 @@ export function createBrowserOcr(assets) {
   }
   async function recognize(bitmap, signal) {
     await wait(ready, signal); clearTimeout(idleTimer);
-    const lines = lineRegions(await layout.findLines(bitmap), bitmap.width, bitmap.height);
-    signal?.throwIfAborted();
+    let boxes;
+    if (layout) {
+      try { boxes = await layout.findLines(bitmap); }
+      catch (error) { if (layout) throw error; }
+    }
+    if (!boxes) return recognition.recognize({ bitmap, includeLines: true });
+    const lines = lineRegions(boxes, bitmap.width, bitmap.height);
     if (!lines.length) return [];
     const texts = await recognition.recognize({ bitmap, lines, includeLines: true });
-    signal?.throwIfAborted();
     return positionedLines(lines, texts);
   }
   return {
