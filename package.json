@@ -1,0 +1,21 @@
+{
+  "name": "legal-browser-ocr",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "node build-wasm.mjs",
+    "build": "esbuild app.js --bundle --format=esm --minify --legal-comments=inline --outfile=dist/app.js && esbuild recognition-worker.js --bundle --format=iife --minify --legal-comments=inline --outfile=dist/recognition-worker.js && node -e \"const fs=require('node:fs');fs.mkdirSync('dist',{recursive:true});fs.copyFileSync('gravure-native.wasm','dist/gravure-native.wasm');fs.copyFileSync('node_modules/pdfjs-dist/build/pdf.worker.min.mjs','dist/pdf.worker.min.mjs')\"",
+    "runtime": "npm run build && node build-runtime.mjs",
+    "bundle": "npm run runtime && node build-single-html.mjs",
+    "test": "node --test --test-concurrency=1 *.test.mjs"
+  },
+  "dependencies": {
+    "pdf-lib": "1.17.1",
+    "pako": "1.0.11",
+    "pdfjs-dist": "4.10.38"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.9"
+  }
+}
